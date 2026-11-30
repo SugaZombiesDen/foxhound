@@ -61,3 +61,12 @@ jobs:
           name: ${{ steps.name.outputs.name }}
           path: target/foxhound-windows-x64/
           retention-days: 30
+      # Debug symbols, for turning crash addresses in logs into code lines.
+      # Not part of the package.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.name }}-symbols
+          path: |
+            target/dist/dist/victory.pdb
+            target/diag/diag/victory.pdb
+          retention-days: 30
