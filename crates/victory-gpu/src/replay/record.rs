@@ -1950,8 +1950,13 @@ unsafe fn note(this: Ptr, cmd: impl FnOnce(&Recorder) -> Cmd) {
 unsafe extern "system" fn list_close(this: Ptr) -> HRESULT {
     // SAFETY: as above.
     unsafe {
+        // The state is found through the object's method table, so before
+        // the runtime's Close: newer D3D12 runtimes (the Agility SDK's
+        // D3D12Core.dll) may point a closed list at a table of their own, and
+        // reading our shim's place in front of that one wrote into theirs.
+        let state = of(this);
         let hr = own!(this, ID3D12GraphicsCommandList_Vtbl.Close)(this);
-        if let Some((_, state)) = of(this) {
+        if let Some((_, state)) = state {
             let mut inner = lock(&state.inner);
             let bytes = std::mem::take(&mut inner.bytes);
             let changes = Arc::new(std::mem::take(&mut inner.changes));
