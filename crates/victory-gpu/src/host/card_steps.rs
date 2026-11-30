@@ -856,6 +856,11 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// copy at its place ahead of them takes its bytes from ([`read_behind_placed`]).
 static DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Since the last frame-rate line, with `VICTORY_PLACED_READS`: submissions whose fills
+/// [`read_behind_placed`] moved, and of them those planned as without the switch because
+/// [`placed_read_on_cpu`] found a step reading the copy's destination ([`PLACED_READER`]).
+static PLACED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Since the last frame-rate line: copies into the buffer between (the spans
 /// of [`lay_out`]).
 static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -979,9 +984,25 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], later: bool) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (mut does, steps, mut dests) = does_and_fills(written, runs, true);
-        let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
-        if by_source && placed_read_on_cpu(&does, written) {
-            return Err(PLACED_READER);
+        // With `VICTORY_PLACED_READS`, the fills moved by `read_behind_placed`; when the guard
+        // finds a step that would read the copy's destination on the CPU, the submission is
+        // planned as without the switch (`does` as it was, `placed_order()` alone), not refused
+        // outright. Refusing it made more submissions wait than the switch saved: 0.6 a frame
+        // refused for `PLACED_READER`, against 0.18 for `BEHIND_PLACED` without the switch
+        // (RTX 5060 Ti, Ryzen 7 7700, Series X profile, 2026-11-30). What is planned then is
+        // what the default plans, so the guard's case is no worse off than with the switch off.
+        let mut by_source = false;
+        if placed_reads() {
+            let before = does.clone();
+            if read_behind_placed(&mut does, written) > 0 {
+                PLACED[0].fetch_add(1, Ordering::Relaxed);
+                if placed_read_on_cpu(&does, written) {
+                    PLACED[1].fetch_add(1, Ordering::Relaxed);
+                    does = before;
+                } else {
+                    by_source = true;
+                }
+            }
         }
         let chosen = plan(&does, stage(), placed_order() || by_source, &mut None)?;
         if chosen.is_empty() {
@@ -1282,6 +1303,13 @@ pub(super) fn log(frames: f64) {
         d[3],
         d[4],
     );
+    if placed_reads() {
+        let [moved, back] = [0, 1].map(|i| PLACED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        tracing::info!(
+            "submissions with fills read where a copy at its place takes its bytes from, per frame \
+             (VICTORY_PLACED_READS): {moved:.2}, of them {back:.2} planned as without the switch for \"{PLACED_READER}\""
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
