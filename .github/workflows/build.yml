@@ -30,13 +30,25 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: '. -> target/dist'
+          workspaces: |
+            . -> target/dist
+            . -> target/diag
       - name: D3D12 Agility SDK runtime (for Windows 10)
         shell: pwsh
         run: .\scripts\get-d3d12.ps1
       - name: Package
         shell: pwsh
         run: .\scripts\build-launcher.ps1 -Package
+      # The diagnostics layer (frame timelines, F2 captures), beside the
+      # release one: the launcher's "Layer build: Diagnostics" starts it.
+      - name: Diagnostics layer (victory-diag.exe)
+        shell: pwsh
+        run: |
+          $repo = (Get-Location).Path
+          $env:RUSTFLAGS = "--remap-path-prefix=$repo=. -C target-cpu=x86-64-v3"
+          cargo build --locked --profile diag -p victory --features diagnostics --target-dir target\diag
+          if ($LASTEXITCODE -ne 0) { throw 'the diagnostics layer did not build' }
+          Copy-Item target\diag\diag\victory.exe target\foxhound-windows-x64\victory-diag.exe
       - name: Name the artifact after the branch and commit
         id: name
         shell: pwsh
