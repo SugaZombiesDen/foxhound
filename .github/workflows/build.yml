@@ -1,0 +1,51 @@
+name: Build
+
+# Builds the release folder (Foxhound.exe + victory.exe + README + licence +
+# the Windows 10 D3D12 runtime) with scripts\build-launcher.ps1 -Package, the
+# same script the upstream releases use, and uploads it as a downloadable
+# artifact. Runs on every push to any branch, and by hand from the Actions tab.
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      # The version and components pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target/dist'
+      - name: D3D12 Agility SDK runtime (for Windows 10)
+        shell: pwsh
+        run: .\scripts\get-d3d12.ps1
+      - name: Package
+        shell: pwsh
+        run: .\scripts\build-launcher.ps1 -Package
+      - name: Name the artifact after the branch and commit
+        id: name
+        shell: pwsh
+        run: |
+          $branch = '${{ github.ref_name }}' -replace '[^A-Za-z0-9._-]', '-'
+          $sha = '${{ github.sha }}'.Substring(0, 7)
+          "name=foxhound-$branch-$sha" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: target/foxhound-windows-x64/
+          retention-days: 30
