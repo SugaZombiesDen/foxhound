@@ -458,8 +458,18 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    // Under pressure the idle scratch and list upload memory is kept warm,
+    // not emptied, unless commit is critically low: pressure starts at 3 GiB
+    // of RAM free and clears only past 5 GiB, so on a 32 GB PC it held for
+    // whole runs, and emptying the spares every second had them made anew
+    // all run (about 40 upload and 20 shared buffers a second in play, RTX
+    // 5060 Ti / 32 GB, 2026-11-30; the same latch and fix in eikkapine's
+    // victory-amd eb7ca47: ~330 buffers a second). Critical commit still
+    // frees all.
+    let critical = crate::residency::critical_commit();
+    SWEPT_CRITICAL.store(critical, Ordering::Relaxed);
     if crate::residency::pressured() {
-        trim_spare_chunks();
+        trim_spare_chunks_to(if critical { 0 } else { WARM_SPARE });
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -2414,15 +2424,28 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Drops spare scratch chunks kept idle when host memory is pressured.
-fn trim_spare_chunks() {
+/// Spare scratch chunks kept under host pressure ([`sweep`]).
+const WARM_SPARE: u64 = 128 << 20;
+
+/// Whether the last [`sweep`] found commit critically low
+/// ([`crate::residency::critical_commit`]): only then are the idle upload
+/// spares cut down under pressure.
+static SWEPT_CRITICAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Drops spare scratch chunks kept idle when host memory is pressured, oldest
+/// first, down to `keep` bytes.
+fn trim_spare_chunks_to(keep: u64) {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
+        let mut n = 0;
+        while n < spare.kept.len() && spare.bytes > keep {
+            spare.bytes -= spare.kept[n].1;
+            n += 1;
+        }
+        if n == 0 {
             return;
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        spare.kept.drain(..n).collect()
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -2868,7 +2891,7 @@ fn give_list_uploads(uploads: Vec<ListUpload>) {
     if uploads.is_empty() {
         return;
     }
-    let limit = if crate::residency::pressured() {
+    let limit = if crate::residency::pressured() && SWEPT_CRITICAL.load(Ordering::Relaxed) {
         LIST_UPLOAD_POOL_PRESSURED
     } else {
         LIST_UPLOAD_POOL_LIMIT
